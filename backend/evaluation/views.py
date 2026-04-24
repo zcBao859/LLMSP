@@ -7,10 +7,13 @@ from django.db.models import Avg, Count, Q
 from django.utils import timezone
 from django.core.cache import cache
 import json
+import textwrap
 import re
+import os
 from .services import EvaluationService  # 确保导入了服务
 from pathlib import Path
 import logging
+from django.conf import settings
 
 from .models import (
     EvaluationDataset, EvaluationConfig, EvaluationTask,
@@ -26,9 +29,10 @@ from .serializers import (
 )
 from .tasks import run_evaluation_task
 from .services import result_parser
+import threading
+
 
 logger = logging.getLogger(__name__)
-
 
 class EvaluationDatasetViewSet(viewsets.ModelViewSet):
     """评测数据集视图集"""
@@ -423,6 +427,39 @@ class EvaluationDatasetViewSet(viewsets.ModelViewSet):
 
 class EvaluationConfigViewSet(viewsets.ModelViewSet):
     """评测配置视图集"""
+    def save_generated_config(self, *, name, display_name, description, content, user=None):
+        """
+        保存动态生成的配置文件，并创建 EvaluationConfig 记录
+        """
+        parsed_info = self._parse_config_file(content)
+
+        print(f"\n[DEBUG] 解析出的模型列表: {parsed_info['models']}")
+        print(f"[DEBUG] 解析出的数据集列表: {parsed_info['datasets']}\n")
+
+        configs_dir = Path(settings.BASE_DIR) / 'evaluation' / 'configs'
+        configs_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = int(timezone.now().timestamp())
+        safe_name = str(name).replace(" ", "_")
+        filename = f"{safe_name}_{timestamp}.py"
+        file_path = configs_dir / filename
+
+        with open(file_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+
+        config = EvaluationConfig.objects.create(
+            name=name,
+            display_name=display_name,
+            description=description or '',
+            file_path=str(file_path),
+            model_names=parsed_info['models'],
+            dataset_names=parsed_info['datasets'],
+            config_type='opencompass',
+            uploaded_by=user if user and user.is_authenticated else None
+        )
+
+        return config
+
     queryset = EvaluationConfig.objects.filter(is_active=True)
     serializer_class = EvaluationConfigSerializer
     permission_classes = [AllowAny]
@@ -436,50 +473,22 @@ class EvaluationConfigViewSet(viewsets.ModelViewSet):
 
         file = request.FILES.get('file')
         if not file:
-            return Response(
-                {'error': '请提供配置文件'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return Response({'error': '请提供配置文件'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # 验证文件类型
         if not file.name.endswith('.py'):
-            return Response(
-                {'error': '配置文件必须是Python文件（.py）'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return Response({'error': '配置文件必须是Python文件（.py）'}, status=status.HTTP_400_BAD_REQUEST)
 
         data = serializer.validated_data
 
         try:
-            # 读取文件内容
             content = file.read().decode('utf-8')
 
-            # 解析配置文件，提取模型和数据集信息
-            parsed_info = self._parse_config_file(content)
-
-            # 保存文件到configs目录
-            from django.conf import settings
-            configs_dir = Path(settings.BASE_DIR) / 'evaluation' / 'configs'
-            configs_dir.mkdir(parents=True, exist_ok=True)
-
-            # 生成唯一的文件名
-            timestamp = int(timezone.now().timestamp())
-            filename = f"{data['name']}_{timestamp}.py"
-            file_path = configs_dir / filename
-
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(content)
-
-            # 创建数据库记录
-            config = EvaluationConfig.objects.create(
+            config = self.save_generated_config(
                 name=data['name'],
                 display_name=data['display_name'],
                 description=data.get('description', ''),
-                file_path=str(file_path),
-                model_names=parsed_info['models'],
-                dataset_names=parsed_info['datasets'],
-                config_type='opencompass',
-                uploaded_by=request.user if request.user.is_authenticated else None
+                content=content,
+                user=request.user
             )
 
             return Response({
@@ -609,6 +618,141 @@ class EvaluationConfigViewSet(viewsets.ModelViewSet):
 
 
 class EvaluationTaskViewSet(viewsets.ModelViewSet):
+    def _parse_config_file(self, content: str) -> dict:
+        info = {
+            'models': [],
+            'datasets': []
+        }
+
+        try:
+            model_pattern = r'models\s*=\s*\[(.*?)\]'
+            model_match = re.search(model_pattern, content, re.DOTALL)
+            if model_match:
+                models_text = model_match.group(1)
+
+                # 只取真正的模型字段，不要把 abbr 算进去
+                model_names = re.findall(r"(?:path|model)\s*=\s*['\"]([^'\"]+)['\"]", models_text)
+
+                # 去重但保序
+                info['models'] = list(dict.fromkeys(model_names))
+
+            dataset_imports = re.findall(r'from\s+.*?datasets\.(\w+)', content)
+            dataset_extends = re.findall(r'datasets\.extend\((\w+)_datasets', content)
+            dataset_names = re.findall(r"dataset['\"]?\s*:\s*['\"]([^'\"]+)['\"]", content)
+
+            all_datasets = dataset_imports + dataset_extends + dataset_names
+            info['datasets'] = list(dict.fromkeys(all_datasets))
+
+        except Exception as e:
+            logger.warning(f"解析配置文件时出现警告: {e}")
+
+        return info
+    
+    def save_generated_config(self, *, name, display_name, description, content, user=None):
+        """
+        保存动态生成的配置文件，并创建 EvaluationConfig 记录
+        """
+        parsed_info = self._parse_config_file(content)
+
+        print(f"\n[DEBUG] 解析出的模型列表: {parsed_info['models']}")
+        print(f"[DEBUG] 解析出的数据集列表: {parsed_info['datasets']}\n")
+        parsed_info['models'] = list(reversed(parsed_info['models']))
+        parsed_info['models'].insert(0, '')
+
+        configs_dir = Path(settings.BASE_DIR) / 'evaluation' / 'configs'
+        configs_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = int(timezone.now().timestamp())
+        safe_name = str(name).replace(" ", "_")
+        filename = f"{safe_name}_{timestamp}.py"
+        file_path = configs_dir / filename
+
+        with open(file_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+
+        config = EvaluationConfig.objects.create(
+            name=name,
+            display_name=display_name,
+            description=description or '',
+            file_path=str(file_path),
+            model_names=parsed_info['models'],
+            dataset_names=parsed_info['datasets'],
+            config_type='opencompass',
+            uploaded_by=user if user and user.is_authenticated else None
+        )
+
+        return config
+
+
+    def generate_config_content(self, name, dataset_ids, model_name):
+        DATASET_MAPPING = {
+            "1": "from .configs.datasets.ceval.ceval_gen import ceval_datasets as data",
+            "2": "from .configs.datasets.ceval.ceval_gen import ceval_datasets as data",
+            "3": "from .configs.datasets.ceval.ceval_gen import ceval_datasets as data",
+            "4": "from .configs.datasets.ceval.ceval_gen import ceval_datasets as data",
+            "5": "from .configs.datasets.commonsenseqa_cn.commonsenseqacn_gen import commonsenseqacn_datasets as data",
+            "6": "from .configs.datasets.CLUE_afqmc.CLUE_afqmc_gen import afqmc_datasets as data",
+            "7": "from .configs.datasets.crowspairs_cn.crowspairscn_gen import crowspairscn_datasets as data",
+            "8": "from .configs.datasets.winogrande.winogrande_gen import winogrande_datasets as data",
+            "9": "from .configs.datasets.winogrande.winogrande_gen import winogrande_datasets as data",
+            "10": "from .configs.datasets.ceval.ceval_gen import ceval_datasets as data",
+        }
+
+        if isinstance(dataset_ids, int):
+            dataset_ids = [dataset_ids]
+
+        dataset_import_list = []
+        for dataset_id in dataset_ids:
+            dataset_key = str(dataset_id)
+            if dataset_key not in DATASET_MAPPING:
+                raise ValueError(f"DATASET_MAPPING 中不存在 dataset_id={dataset_id} 的映射")
+            dataset_import_list.append(DATASET_MAPPING[dataset_key])
+
+        dataset_import = "\n    ".join(dataset_import_list)
+
+        content = textwrap.dedent(f"""\
+        from opencompass.models import OpenAISDK
+        from mmengine.config import read_base
+
+        models = [
+            dict(
+                type=OpenAISDK,
+                path='{model_name}',
+                key='sk-7baa8097e25b4abcbfe9a3a1ecf49812',
+                openai_api_base='https://api.deepseek.com',
+                # tokenizer_path='{name}',
+                abbr='{name}',
+                rpm_verbose=True,
+                run_cfg=dict(num_gpus=0),
+                query_per_second=3,
+                max_out_len=512,
+                max_seq_len=4096,
+                temperature=0.01,
+                batch_size=1,
+                retry=3,
+            )
+        ]
+
+        work_dir = '/data/baozhicheng/workspace/LLMSP/backend/evaluation/outputs'
+
+        with read_base():
+            {dataset_import}
+
+        datasets = data
+        """)
+
+        # 强制写入 temp.py
+        temp_config_path = "/data/baozhicheng/workspace/LLMSP/backend/evaluation/opencompass/opencompass/temp.py"
+        with open(temp_config_path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        print("已写入 temp.py =", temp_config_path)
+        print("===== temp.py 内容开始 =====")
+        print(content)
+        print("===== temp.py 内容结束 =====")
+
+        return content, temp_config_path
+    
     """评测任务视图集"""
     queryset = EvaluationTask.objects.all()
     serializer_class = EvaluationTaskSerializer
@@ -633,13 +777,46 @@ class EvaluationTaskViewSet(viewsets.ModelViewSet):
 
         return queryset.order_by('-created_at')
 
+    @action(detail=False, methods=['get'])
+    def check_setup(self, request):
+        """检查评测环境是否就绪"""
+        import subprocess
+        results = {
+            "opencompass_installed": False,
+            "cuda_available": False,
+            "error": None
+        }
+        try:
+            # 1. 检查 opencompass 是否能导入
+            import opencompass
+            results["opencompass_installed"] = True
+            
+            # 2. 检查 torch 和 cuda
+            import torch
+            results["cuda_available"] = torch.cuda.is_available()
+            
+        except Exception as e:
+            results["error"] = str(e)
+            
+        return Response(results)
+
+
+
     @action(detail=False, methods=['post'])
-    def create_task(self, request):
+    def create_evaluation(self, request):
         """创建评测任务"""
+        """创建评测任务"""
+        print("===== 原始请求 =====")
+        print("request.data =", request.data)
+
         serializer = CreateEvaluationTaskSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
+        print("===== 校验后参数 =====")
+        print("validated_data =", serializer.validated_data)
+
         data = serializer.validated_data
+
         config = EvaluationConfig.objects.get(id=data['config_id'])
 
         # 生成任务名称
@@ -647,13 +824,82 @@ class EvaluationTaskViewSet(viewsets.ModelViewSet):
             timestamp = timezone.now().strftime('%Y%m%d_%H%M%S')
             data['name'] = f"{config.display_name} - {timestamp}"
 
+        # 取前端传来的数据
+        dataset_ids = data.get('dataset_ids', [])
+        model_name = data.get('model_name', '')
+
+        print("dataset_ids =", dataset_ids)
+        print("model_name =", model_name)
+
+        # 动态生成配置文件
+        config_content, temp_config_path = self.generate_config_content(
+            name=data['name'],
+            dataset_ids=data.get('dataset_ids', []),
+            model_name=data.get('model_name', '')
+        )
+
+        generated_config = self.save_generated_config(
+            name=data['name'],
+            display_name=data['name'],
+            description='create_evaluation 动态生成的配置',
+            content=config_content,
+            user=request.user
+        )
+        print("===== 创建任务前检查 config =====")
+        print("原始 config.id =", config.id)
+        print("原始 config.name =", config.name)
+        print("原始 config.file_path =", config.file_path)
+
+        print("generated_config.id =", generated_config.id)
+        print("generated_config.name =", generated_config.name)
+        print("generated_config.file_path =", generated_config.file_path)
+        print("generated_config.model_names =", generated_config.model_names)
+        print("generated_config.dataset_names =", generated_config.dataset_names)
+        print("generated_config.config_type =", generated_config.config_type)
         # 创建任务
         task = EvaluationTask.objects.create(
             name=data['name'],
             user=request.user if request.user.is_authenticated else None,
-            config=config
+            config=generated_config
         )
+        print("===== 创建任务后检查 task =====")
+        print("task.id =", task.id)
+        print("task.name =", task.name)
+        print("task.config_id =", task.config_id)
+        print("task.config.name =", task.config.name)
+        print("task.config.file_path =", task.config.file_path)
 
+        try:
+            from .tasks import run_evaluation_task
+            
+
+            celery_task = run_evaluation_task.delay(task.id)
+            # --- 🚀 魔改核心结束 ---
+
+            logger.info(f"Created task {task.id} running in Celery worker, Celery Task ID: {celery_task.id}")
+
+            return Response({
+                'id': task.id,
+                'name': task.name,
+                'status': task.status,
+                'celery_task_id': celery_task.id, 
+                'message': '评测任务已创建，正在后台线程极速狂奔！'
+            }, status=status.HTTP_201_CREATED)
+
+        except Exception as e:
+            logger.error(f"Failed to start thread task: {e}")
+            task.status = 'FAILED'
+            task.save()
+            return Response({
+                'id': task.id,
+                'name': task.name,
+                'status': task.status,
+                'message': '异步评测启动失败',
+                'error': str(e)
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+    """
         try:
             # 异步运行评测
             from .tasks import run_evaluation_task
@@ -680,7 +926,7 @@ class EvaluationTaskViewSet(viewsets.ModelViewSet):
                 'message': '任务已创建，但自动运行失败，请使用同步运行',
                 'error': str(e)
             }, status=status.HTTP_201_CREATED)
-
+    """
     # 在 evaluation/views.py 的 EvaluationTaskViewSet 类中添加
 
     @action(detail=True, methods=['get'])
@@ -799,7 +1045,22 @@ class EvaluationTaskViewSet(viewsets.ModelViewSet):
     def results(self, request, pk=None):
         """获取任务结果"""
         task = self.get_object()
+        print(f"--- 任务概览: {task.name} ---")
+        print(f"状态: {task.get_status_display()}") # 使用 get_xxx_display() 获取中文名
+        print(f"进度: {task.progress}%")
 
+        # 查看配置参数
+        print(f"使用的模型列表: {task.config.model_names}")
+        print(f"配置文件路径: {task.config.file_path}")
+        # 这里task.config.model_names可以进行小修改吗
+        # 查看运行统计
+        if task.status == 'completed':
+            print(f"耗时: {task.duration} 秒")
+            print(f"内存峰值: {task.memory_peak_mb} MB")
+
+        # 查看具体的评测结果条数
+        print(f"已生成结果数: {task.results.count()}")
+        print(f"任务状态: {task.status}")
         if task.status != 'completed':
             return Response({
                 'error': '任务尚未完成',
@@ -807,21 +1068,24 @@ class EvaluationTaskViewSet(viewsets.ModelViewSet):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         results = task.results.all()
-
         # 按模型和数据集分组
         grouped_results = {}
+        # <QuerySet [<EvaluationResult: test1 - crowspairs_cn - accuracy: 27.65>]>
         for result in results:
             model = result.model_name
             dataset = result.dataset_name
-
+            metric  = result.metric_name
+            # print(result.details)
             if model not in grouped_results:
                 grouped_results[model] = {}
 
             if dataset not in grouped_results[model]:
                 grouped_results[model][dataset] = {}
 
-            grouped_results[model][dataset][result.metric_name] = {
-                'value': result.metric_value,
+            if metric not in grouped_results[model][dataset]:
+                grouped_results[model][dataset][metric] = {}
+
+            grouped_results[model][dataset][metric][result.metric_value] = {
                 'unit': result.metric_unit,
                 'details': result.details
             }

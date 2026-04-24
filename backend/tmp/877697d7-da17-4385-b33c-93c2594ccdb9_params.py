@@ -1,0 +1,69 @@
+datasets = [
+    [
+        dict(
+            abbr='ceval-computer_network',
+            eval_cfg=dict(
+                evaluator=dict(
+                    type='opencompass.openicl.icl_evaluator.AccEvaluator'),
+                pred_postprocessor=dict(
+                    type=
+                    'opencompass.utils.text_postprocessors.first_capital_postprocess'
+                )),
+            infer_cfg=dict(
+                ice_template=dict(
+                    ice_token='</E>',
+                    template=dict(
+                        begin='</E>',
+                        round=[
+                            dict(
+                                prompt=
+                                '以下是中国关于计算机网络考试的单项选择题，请选出其中的正确答案。\n{question}\nA. {A}\nB. {B}\nC. {C}\nD. {D}\n答案: ',
+                                role='HUMAN'),
+                            dict(prompt='{answer}', role='BOT'),
+                        ]),
+                    type=
+                    'opencompass.openicl.icl_prompt_template.PromptTemplate'),
+                inferencer=dict(
+                    type='opencompass.openicl.icl_inferencer.GenInferencer'),
+                retriever=dict(
+                    fix_id_list=[
+                        0,
+                        1,
+                        2,
+                        3,
+                        4,
+                    ],
+                    type='opencompass.openicl.icl_retriever.FixKRetriever')),
+            name='computer_network',
+            path='opencompass/ceval-exam',
+            reader_cfg=dict(
+                input_columns=[
+                    'question',
+                    'A',
+                    'B',
+                    'C',
+                    'D',
+                ],
+                output_column='answer',
+                test_split='val',
+                train_split='dev'),
+            type='opencompass.datasets.CEvalDataset'),
+    ],
+]
+models = [
+    dict(
+        abbr='test1',
+        batch_size=1,
+        key='sk-7baa8097e25b4abcbfe9a3a1ecf49812',
+        max_out_len=512,
+        max_seq_len=4096,
+        openai_api_base='https://api.deepseek.com',
+        path='deepseek-chat',
+        query_per_second=3,
+        retry=3,
+        rpm_verbose=True,
+        run_cfg=dict(num_gpus=0),
+        temperature=0.01,
+        type='opencompass.models.OpenAISDK'),
+]
+work_dir = '/data/baozhicheng/workspace/LLMSP/backend/evaluation/outputs/20260328_165227'

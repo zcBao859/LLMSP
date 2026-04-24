@@ -12,7 +12,26 @@ from django.conf import settings
 from django.core.cache import cache
 import sys
 
+
+env = os.environ.copy()
+env["HF_ENDPOINT"] = "https://hf-mirror.com"
+
 logger = logging.getLogger(__name__)
+
+def print_file_content(file_path):
+    """使用print打印文件内容"""
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+            print(f"文件内容: {file_path}")
+            print("=" * 50)
+            print(content)
+            print("=" * 50)
+    except FileNotFoundError:
+        print(f"错误: 文件 {file_path} 不存在")
+    except Exception as e:
+        print(f"读取文件时出错: {e}")
+
 
 
 class EvaluationService:
@@ -24,7 +43,7 @@ class EvaluationService:
         self.opencompass_path = self.evaluation_dir / 'opencompass'
         self.run_script = self.evaluation_dir / 'run.py'
         # OpenCompass默认输出到 outputs/default/
-        self.outputs_dir = self.base_dir / 'outputs' / 'default'
+        self.outputs_dir = self.base_dir / 'outputs'
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
         # 任务日志目录
         self.task_logs_dir = self.evaluation_dir / 'task_logs'
@@ -41,7 +60,7 @@ class EvaluationService:
         # 开始时间戳
         start_time = time.time()
 
-        # 日志文件
+        # 日志文件 (这里假设 self.task_logs_dir 已经是 Path 对象)
         log_file = self.task_logs_dir / f'task_{task_id}_run.log'
 
         # 用于存储实际的工作目录
@@ -56,233 +75,117 @@ class EvaluationService:
             # 验证 run.py 存在
             if not self.run_script.exists():
                 raise FileNotFoundError(f"Run script not found: {self.run_script}")
-
+            
             # 获取配置文件的绝对路径
             config_path_absolute = config_path_obj.absolute()
 
             # 构建命令 - 使用绝对路径
             cmd = [
-                sys.executable,  # 使用当前Python解释器
-                str(self.run_script.absolute()),  # 使用run.py的绝对路径
-                str(config_path_absolute)  # 配置文件使用绝对路径
+                'python',
+                # str(self.run_script.absolute()),  # 使用run.py的绝对路径
+                '/data/baozhicheng/workspace/LLMSP/backend/evaluation/opencompass/run.py',
+                # str(config_path_absolute)  # 配置文件使用绝对路径
+                '/data/baozhicheng/workspace/LLMSP/backend/evaluation/opencompass/opencompass/temp.py'
             ]
 
-            # 设置环境变量
-            env = os.environ.copy()
+            # file_path = '/data/baozhicheng/workspace/LLMSP/backend/evaluation/opencompass/opencompass/test3.py'
+            # print_file_content(file_path)
 
-            # 重要：调整PYTHONPATH的顺序，确保正确的导入路径
-            pythonpath_parts = []
+            print("开始跑 - 使用 Popen 实时捕获日志",cmd)
+            
+            # 确保日志目录存在
+            log_file.parent.mkdir(parents=True, exist_ok=True)
 
-            # 1. 添加 evaluation 目录作为第一优先级
-            # 这样 opencompass 可以作为一个正确的 Python 包被导入
-            pythonpath_parts.append(str(self.evaluation_dir))
+            # 准备完整的 stdout 用于后续正则匹配 Actual Work Dir
+            full_stdout_buffer = []
 
-            # 2. 如果有原始的 PYTHONPATH，添加它
-            if 'PYTHONPATH' in env:
-                pythonpath_parts.append(env['PYTHONPATH'])
+            # 1. 使用 Popen 替代 run，并合并标准错误到标准输出
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, 
+                text=True,
+                cwd="/data/baozhicheng/workspace/LLMSP/backend/evaluation/opencompass",
+                bufsize=1, # 行缓冲
+                env=env
+            )
 
-            # 3. 添加 site-packages 路径
-            import site
-            site_packages = site.getsitepackages()
-            for sp in site_packages:
-                if os.path.exists(sp):
-                    pythonpath_parts.append(sp)
+            # 2. 边跑边把日志写进文件，并解析进度
+            with open(log_file, 'w', encoding='utf-8') as f_log:
+                # iter() 会不断调用 readline，直到遇到空字符串（进程结束）
+                for line in iter(process.stdout.readline, ''):
+                    # 把当前行写入日志文件并强制刷新，前端立马就能读到！
+                    f_log.write(line)
+                    f_log.flush() 
+                    
+                    # 存入 buffer 供跑完后分析
+                    full_stdout_buffer.append(line)
 
-            # 设置新的 PYTHONPATH
-            env['PYTHONPATH'] = os.pathsep.join(pythonpath_parts)
+                    # --- 🚀 进度更新核心逻辑 ---
+                    if progress_callback:
+                        import re
+                        # 1. 尝试匹配 [10/100] 这种格式
+                        match = re.search(r'\[(\d+)/(\d+)\]', line)
+                        if match:
+                            current = int(match.group(1))
+                            total = int(match.group(2))
+                            if total > 0:
+                                progress_val = int((current / total) * 100)
+                                monitor_data = {
+                                    'processed_samples': current,
+                                    'total_samples': total,
+                                    'phase': '模型推理评估中...'
+                                }
+                                # 触发回调，更新数据库！
+                                progress_callback(progress_val, monitor_data)
+                        else:
+                            # 2. 尝试匹配 Progress: 50% 这种格式
+                            match_pct = re.search(r'Progress:\s*(\d+)%', line)
+                            if match_pct:
+                                progress_val = int(match_pct.group(1))
+                                monitor_data = {
+                                    'phase': '模型推理评估中...'
+                                }
+                                # 触发回调，更新数据库！
+                                progress_callback(progress_val, monitor_data)
 
-            # 设置 OpenCompass 相关的环境变量
-            # 这可能有助于 OpenCompass 正确找到配置文件
-            env['OPENCOMPASS_ROOT'] = str(self.opencompass_path)
-            env['OPENCOMPASS_CONFIG_ROOT'] = str(self.opencompass_path / 'configs')
-
-            # 添加 evaluation 目录到 sys.path
-            # 这样 opencompass 可以作为模块被正确导入
-            init_code = f"""
-import sys
-import os
-evaluation_dir = '{str(self.evaluation_dir)}'
-if evaluation_dir not in sys.path:
-    sys.path.insert(0, evaluation_dir)
-"""
-            env['PYTHONPATH'] = str(self.evaluation_dir) + os.pathsep + env.get('PYTHONPATH', '')
-
-            # 添加一个标志，让 run.py 知道是从程序运行的
-            env['OPENCOMPASS_RUN_FROM_SERVICE'] = '1'
-
-            # 添加API密钥
-            if hasattr(settings, 'OPENAI_API_KEY'):
-                env['OPENAI_API_KEY'] = settings.OPENAI_API_KEY
-            if hasattr(settings, 'DEEPSEEK_API_KEY'):
-                env['DEEPSEEK_API_KEY'] = settings.DEEPSEEK_API_KEY
-
-            # 记录详细信息
-            logger.info(f"Task ID: {task_id}")
-            logger.info(f"Running command: {' '.join(cmd)}")
-            logger.info(f"Working directory: {self.base_dir}")
-            logger.info(f"Config file: {config_path_absolute}")
-            logger.info(f"PYTHONPATH: {env.get('PYTHONPATH', '')}")
-            logger.info(f"OPENCOMPASS_ROOT: {env.get('OPENCOMPASS_ROOT', '')}")
-            logger.info(f"OPENCOMPASS_CONFIG_ROOT: {env.get('OPENCOMPASS_CONFIG_ROOT', '')}")
-
-            # 创建调试信息文件
-            debug_file = self.task_logs_dir / f'task_{task_id}_debug.log'
-            with open(debug_file, 'w', encoding='utf-8') as df:
-                df.write(f"Task ID: {task_id}\n")
-                df.write(f"Command: {' '.join(cmd)}\n")
-                df.write(f"Working directory: {self.base_dir}\n")
-                df.write(f"Config file: {config_path_absolute}\n")
-                df.write(f"PYTHONPATH: {env.get('PYTHONPATH', '')}\n")
-                df.write(f"OPENCOMPASS_ROOT: {env.get('OPENCOMPASS_ROOT', '')}\n")
-                df.write(f"OPENCOMPASS_CONFIG_ROOT: {env.get('OPENCOMPASS_CONFIG_ROOT', '')}\n")
-                df.write(f"Python executable: {sys.executable}\n")
-                df.write(f"Run script exists: {self.run_script.exists()}\n")
-                df.write(f"OpenCompass path exists: {self.opencompass_path.exists()}\n")
-
-                # 检查 configs 目录结构
-                configs_path = self.opencompass_path / 'configs'
-                df.write(f"\nConfigs path exists: {configs_path.exists()}\n")
-                if configs_path.exists():
-                    df.write(f"Configs path: {configs_path}\n")
-                    # 列出 datasets 目录
-                    datasets_path = configs_path / 'datasets'
-                    if datasets_path.exists():
-                        df.write(f"Datasets path exists: {datasets_path.exists()}\n")
-                        df.write(f"Datasets subdirs: {[d.name for d in datasets_path.iterdir() if d.is_dir()][:10]}\n")
-
-                # 列出 opencompass 目录结构以便调试
-                df.write("\nOpenCompass directory structure:\n")
-                if self.opencompass_path.exists():
-                    for root, dirs, files in os.walk(self.opencompass_path):
-                        level = root.replace(str(self.opencompass_path), '').count(os.sep)
-                        if level > 3:  # 限制深度
-                            continue
-                        indent = ' ' * 2 * level
-                        df.write(f"{indent}{os.path.basename(root)}/\n")
-                        subindent = ' ' * 2 * (level + 1)
-                        # 只显示关键文件
-                        for file in files[:5]:
-                            if file.endswith(('.py', '.json', '.yaml')):
-                                df.write(f"{subindent}{file}\n")
-
-            # 运行评测
-            with open(log_file, 'w', encoding='utf-8') as f:
-                # 写入头部信息
-                f.write(f"=== Evaluation Task {task_id} ===\n")
-                f.write(f"Start time: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                f.write(f"Command: {' '.join(cmd)}\n")
-                f.write(f"Working directory: {self.base_dir}\n")
-                f.write(f"Config file: {config_path_absolute}\n")
-                f.write("=" * 50 + "\n\n")
-                f.flush()
-
-                # 在 base_dir 下运行
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=f,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    env=env,
-                    cwd=str(self.base_dir),
-                    bufsize=1  # 行缓冲
-                )
-
-                # 监控进度
-                while process.poll() is None:
-                    # 解析日志获取进度和工作目录
-                    progress_info = self._parse_progress_from_log(log_file)
-
-                    if progress_info:
-                        # 如果找到了工作目录，记录下来
-                        if progress_info.get('work_dir'):
-                            actual_work_dir = progress_info['work_dir']
-
-                        if progress_callback:
-                            progress_callback({
-                                'progress': progress_info.get('progress', 0),
-                                'work_dir': actual_work_dir,
-                                'log_file': str(log_file)
-                            })
-
-                    time.sleep(5)  # 每5秒检查一次
-
-            # 检查返回码
+            # 3. 等待进程彻底结束并获取状态码
+            process.wait()
+            print("跑完了，退出码：", process.returncode)
+            
             if process.returncode != 0:
-                with open(log_file, 'r', encoding='utf-8') as f:
-                    error_log = f.read()
+                raise RuntimeError(f"评测脚本执行失败，退出码 {process.returncode}")
 
-                # 提取错误信息
-                error_lines = error_log.split('\n')
+            # 将 list 拼回完整的字符串，让下面的正则表达式继续工作
+            result_stdout_str = "".join(full_stdout_buffer)
 
-                # 查找包含错误关键词的行
-                error_summary_lines = []
-                keywords = ['error', 'exception', 'traceback', 'failed', 'import', 'ConfigParsingError', 'not found']
-
-                for i, line in enumerate(error_lines):
-                    if any(keyword in line.lower() for keyword in keywords):
-                        # 获取错误行及其上下文
-                        start = max(0, i - 3)
-                        end = min(len(error_lines), i + 4)
-                        error_summary_lines.extend(error_lines[start:end])
-                        error_summary_lines.append('...')
-
-                # 如果没有找到特定错误，取最后50行
-                if not error_summary_lines:
-                    error_summary_lines = error_lines[-50:]
-
-                error_summary = '\n'.join(error_summary_lines[-100:])  # 最多100行
-
-                logger.error(f"Evaluation failed with code {process.returncode}")
-                logger.error(f"Error summary:\n{error_summary}")
-
-                raise Exception(
-                    f"Evaluation failed with code {process.returncode}\n"
-                    f"Log file: {log_file}\n"
-                    f"Debug file: {debug_file}\n"
-                    f"Error summary:\n{error_summary}"
-                )
-
-            # 如果没有找到工作目录，尝试查找最新的
-            if not actual_work_dir:
+            # 1. 从标准输出中正则匹配出本次运行的输出目录 (Current exp folder)
+            import re
+            # 👇 修复 1：把 result.stdout 换成了 result_stdout_str
+            match = re.search(r'Current exp folder:\s*([^\n]+)', result_stdout_str)
+            if match:
+                actual_work_dir = Path(match.group(1).strip())
+            else:
+                # 如果没匹配到，就降级去输出目录找最新的文件夹
                 actual_work_dir = self.find_latest_work_dir(task_id)
-                if actual_work_dir:
-                    logger.info(f"Found work directory: {actual_work_dir}")
+            
+            # 2. 从刚才找到的目录中去解析 OpenCompass 生成的 json 结果
+            parsed_results = {}
+            if actual_work_dir:
+                parsed_results = self._parse_results_from_work_dir(actual_work_dir)
 
-            # 解析结果
-            results = self._parse_results_from_work_dir(actual_work_dir)
-
-            # 更新任务的工作目录
-            from evaluation.models import EvaluationTask
-            task = EvaluationTask.objects.get(id=task_id)
-            task.work_dir = str(actual_work_dir) if actual_work_dir else None
-            task.log_file = str(log_file)
-            task.save()
-
+            # 3. 将解析好的字典格式的数据返回给 tasks.py，这样 save_results 就能正常 .items() 遍历了
             return {
                 'work_dir': str(actual_work_dir) if actual_work_dir else None,
                 'log_file': str(log_file),
-                'results': results,
+                'results': parsed_results,  
+                'raw_stdout': result_stdout_str, 
                 'duration': time.time() - start_time
             }
 
+            
         except Exception as e:
-            logger.error(f"Evaluation failed: {e}")
-
-            # 记录更多调试信息
-            logger.error(f"Task ID: {task_id}")
-            logger.error(f"Config path: {config_path}")
-            logger.error(f"Evaluation dir exists: {self.evaluation_dir.exists()}")
-            logger.error(f"Run script exists: {self.run_script.exists()}")
-
-            # 尝试读取日志文件以获取更多信息
-            if log_file.exists():
-                try:
-                    with open(log_file, 'r', encoding='utf-8') as f:
-                        recent_logs = f.read()[-2000:]  # 最后2000字符
-                    logger.error(f"Recent log output:\n{recent_logs}")
-                except:
-                    pass
-
+            print("跑失败了:", e)
             raise
 
     def _parse_progress_from_log(self, log_file: Path) -> Optional[Dict]:
@@ -366,38 +269,57 @@ if evaluation_dir not in sys.path:
         except Exception as e:
             logger.warning(f"Failed to find latest work dir: {e}")
             return None
-
+    
     def _parse_results_from_work_dir(self, work_dir: Optional[Path]) -> Optional[Dict]:
         """从工作目录解析评测结果"""
         if not work_dir or not work_dir.exists():
             return None
 
         try:
-            # 查找结果文件
-            # OpenCompass 通常会生成 summary 文件
+            # 1. 优先尝试解析 CSV 文件 (OpenCompass 默认稳定输出)
+            import csv
+            csv_files = list(work_dir.glob("summary/summary*.csv"))
+            if csv_files:
+                # 获取最新的 CSV 文件
+                latest_csv = max(csv_files, key=lambda x: x.stat().st_mtime)
+                results = {}
+                
+                with open(latest_csv, 'r', encoding='utf-8') as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        dataset_name = row.get('dataset')
+                        metric_name = row.get('metric')
+                        
+                        # OpenCompass 的 CSV 里，固定的列是这几个，其他的列名就是模型名 (如 test1)
+                        fixed_cols = {'dataset', 'version', 'metric', 'mode'}
+                        
+                        for col_name, value in row.items():
+                            if col_name not in fixed_cols and value.strip() != '-':
+                                model_name = col_name
+                                try:
+                                    # 尝试把分数转成浮点数
+                                    num_value = float(value)
+                                except ValueError:
+                                    continue
+                                
+                                # 构建嵌套字典: results['test1']['ceval-computer_network']['accuracy'] = 0.00
+                                if model_name not in results:
+                                    results[model_name] = {}
+                                if dataset_name not in results[model_name]:
+                                    results[model_name][dataset_name] = {}
+                                    
+                                results[model_name][dataset_name][metric_name] = num_value
+                
+                if results:
+                    return results
+
+            # 2. 如果没有 CSV，降级查找 JSON 文件 (保留你原来的逻辑防身)
             summary_files = list(work_dir.glob("**/summary*.json"))
-
             if summary_files:
-                # 读取最新的 summary 文件
                 latest_summary = max(summary_files, key=lambda x: x.stat().st_mtime)
-
+                import json
                 with open(latest_summary, 'r', encoding='utf-8') as f:
                     return json.load(f)
-
-            # 如果没有 summary 文件，查找其他结果文件
-            result_files = list(work_dir.glob("**/*result*.json"))
-
-            if result_files:
-                results = {}
-                for result_file in result_files:
-                    try:
-                        with open(result_file, 'r', encoding='utf-8') as f:
-                            data = json.load(f)
-                            results[result_file.stem] = data
-                    except:
-                        pass
-
-                return results if results else None
 
             return None
 
@@ -455,6 +377,11 @@ if evaluation_dir not in sys.path:
         from evaluation.models import EvaluationResult
         from .result_parser import ResultParser
 
+        # --- 增加防爆盾 ---
+        if not results:
+            logger.warning(f"Task {task.id} 结果为空，跳过保存。")
+            return
+            
         parser = ResultParser()
 
         # 解析结果

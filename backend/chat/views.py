@@ -269,8 +269,14 @@ class ModelViewSet(viewsets.ViewSet):
         if provider == 'deepseek':
             service = DeepSeekService()
         else:
+            return Response(
+                {'error': f'功能开发中：暂时未开启对 {provider} 模型的支持'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        """
+        else:
             service = OllamaService()
-
+        """
         try:
             models = service.list_models()
             return Response({
@@ -291,6 +297,7 @@ class ModelViewSet(viewsets.ViewSet):
 
         results = {}
 
+        """
         # 检查指定的提供商或所有提供商
         if not provider or provider == 'ollama':
             ollama_service = OllamaService()
@@ -299,6 +306,7 @@ class ModelViewSet(viewsets.ViewSet):
                 'base_url': ollama_service.base_url,
                 'default_model': ollama_service.default_model
             }
+        """
 
         if not provider or provider == 'deepseek':
             deepseek_service = DeepSeekService()

@@ -5,7 +5,7 @@ from opencompass.openicl.icl_evaluator import AccEvaluator
 from opencompass.datasets import CEvalDataset
 from opencompass.utils.text_postprocessors import first_capital_postprocess
 
-
+"""
 ceval_subject_mapping = {
     'computer_network': ['Computer Network', '计算机网络', 'STEM'],
     'operating_system': ['Operating System', '操作系统', 'STEM'],
@@ -60,6 +60,12 @@ ceval_subject_mapping = {
     'tax_accountant': ['Tax Accountant', '税务师', 'Other'],
     'physician': ['Physician', '医师资格', 'Other'],
 }
+"""
+
+ceval_subject_mapping = {
+    'computer_network': ['Computer Network', '计算机网络', 'STEM'],
+}
+
 ceval_all_sets = list(ceval_subject_mapping.keys())
 
 ceval_datasets = []

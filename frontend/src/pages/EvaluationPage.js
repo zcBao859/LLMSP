@@ -10,15 +10,19 @@ import {
   CheckCircleOutlined, ClockCircleOutlined, ExclamationCircleOutlined,
   SafetyOutlined, FileSearchOutlined, RobotOutlined,
   CloudOutlined, ApiOutlined, UploadOutlined, SettingOutlined,
-  InfoCircleOutlined, ReloadOutlined, ThunderboltOutlined
+  InfoCircleOutlined, ReloadOutlined, ThunderboltOutlined,
+  EditOutlined
 } from '@ant-design/icons';
 import { chatAPI, evaluationAPI, TaskPoller } from '../services/api';
 import EvaluationMonitor from '../components/EvaluationMonitor';
+import { PlusOutlined } from '@ant-design/icons';
+
 
 const { Step } = Steps;
 const { Option } = Select;
 const { TextArea } = Input;
 const { Title, Text } = Typography;
+
 
 const EvaluationPage = () => {
   const [currentStep, setCurrentStep] = useState(0);
@@ -30,7 +34,8 @@ const EvaluationPage = () => {
   const [provider, setProvider] = useState('ollama');
   const [systemStatus, setSystemStatus] = useState(null);
   const [batchMode, setBatchMode] = useState(false);
-
+  const [addModelModalVisible, setAddModelModalVisible] = useState(false);
+  const [addModelForm] = Form.useForm();
   // 表单数据
   const [form] = Form.useForm();
   const [selectedModels, setSelectedModels] = useState([]); // 支持多选
@@ -58,6 +63,8 @@ const EvaluationPage = () => {
     startTime: null,
     elapsedTime: 0
   });
+
+    const [taskName, setTaskName] = useState('');
 
   // 任务相关
   const [currentTasks, setCurrentTasks] = useState([]); // 支持多任务
@@ -189,8 +196,10 @@ const EvaluationPage = () => {
 
       let response;
       if (batchMode && selectedModels.length > 1) {
+        const finalTaskName = taskName?.trim() || `批量评测任务 - ${new Date().toLocaleString()}`;
         // 批量评测
         response = await evaluationAPI.batchEvaluation({
+          name: finalTaskName, // <--- 补上这行！
           model_names: selectedModels,
           dataset_ids: selectedDatasets,
           config: {
@@ -208,26 +217,38 @@ const EvaluationPage = () => {
         });
       } else {
         // 单个评测
-        const taskName = `${selectedModels[0]} - ${new Date().toLocaleString()}`;
-        response = await evaluationAPI.createEvaluation({
-          name: taskName,
-          model_name: selectedModels[0],
-          dataset_ids: selectedDatasets,
-          config: {
-            ...evaluationConfig,
-            provider: provider,
-          },
-          run_async: true,
-        });
+        const finalTaskName = taskName?.trim();
 
-        setCurrentTasks([response]);
+          if (!finalTaskName) {
+            message.warning('请输入任务名称');
+            setLoading(false);
+            return;
+          }
+
+
+
+          response = await evaluationAPI.createEvaluation({
+            name: finalTaskName,
+            config_id: 10,   
+            model_name: selectedModels[0],
+            dataset_ids: selectedDatasets,
+            config: {
+              ...evaluationConfig,
+              provider: provider,
+            },
+            run_async: true,
+          });
+        
+        const taskData = { ...response, task_id: response.id };
+
+        setCurrentTasks([taskData]);
         message.success('评测任务已创建');
 
         // 启动轮询
-        startTaskPoller(response.task_id);
+        startTaskPoller(taskData.task_id);
       }
 
-      setCurrentStep(2);
+      setCurrentStep(3);
     } catch (error) {
       message.error('创建评测任务失败');
     } finally {
@@ -435,11 +456,15 @@ const EvaluationPage = () => {
     setConfigModalVisible(false);
     message.success('配置已保存');
   };
-
+  
   const steps = [
     {
       title: '选择模型',
       icon: <RobotOutlined />,
+    },
+    {
+      title: '任务名称',
+      icon: <EditOutlined />,
     },
     {
       title: '选择数据集',
@@ -473,6 +498,13 @@ const EvaluationPage = () => {
                 <Button icon={<SettingOutlined />} onClick={showConfigModal}>
                   评测配置
                 </Button>
+                  <Button
+    type="dashed"
+    icon={<PlusOutlined />}
+    onClick={() => setAddModelModalVisible(true)}
+  >
+    其他模型
+  </Button>
               </Space>
             }
           >
@@ -575,6 +607,24 @@ const EvaluationPage = () => {
 
       case 1:
         return (
+          <Card title="设置任务名称">
+            <Space direction="vertical" style={{ width: '100%' }} size="large">
+                <Input
+                    placeholder="请输入任务名称，例如：安全评测-5"
+                    value={taskName}
+                    onChange={(e) => setTaskName(e.target.value)} // <--- 修改成这样
+                    maxLength={100} // 建议把 maxLength 改大一点，名称通常比较长
+                  />
+
+              <Text type="secondary">
+                当前任务名称：{taskName || '未填写（将自动生成）'}
+              </Text>
+            </Space>
+          </Card>
+        );
+
+      case 2:
+        return (
           <Card title="选择评测数据集" extra={
             <Space>
               <Button icon={<UploadOutlined />} onClick={() => setUploadModalVisible(true)}>
@@ -590,7 +640,7 @@ const EvaluationPage = () => {
                 <span>按类别筛选：</span>
                 <Checkbox.Group
                   options={categories.map(cat => ({
-                    label: `${cat.label} (${cat.count})`,
+                    label: `${cat.label}`,
                     value: cat.value,
                   }))}
                   value={selectedCategories}
@@ -622,12 +672,7 @@ const EvaluationPage = () => {
                       return <Tag>{category?.label || cat}</Tag>;
                     }
                   },
-                  {
-                    title: '样本数',
-                    key: 'sample_count',
-                    render: (_, record) => record.config?.sample_count || '-',
-                    width: 100,
-                  },
+                  
                   {
                     title: '描述',
                     dataIndex: 'description',
@@ -668,7 +713,7 @@ const EvaluationPage = () => {
           </Card>
         );
 
-      case 2:
+      case 3:
         return (
           <Card title="评测进度">
             {currentTasks.length === 0 ? (
@@ -837,7 +882,7 @@ const EvaluationPage = () => {
         {renderStepContent()}
       </div>
 
-      {currentStep < 2 && (
+      {currentStep < 3 && (
         <Card style={{ marginTop: 16 }}>
           <Space>
             <Button
@@ -850,10 +895,10 @@ const EvaluationPage = () => {
               type="primary"
               disabled={
                 (currentStep === 0 && selectedModels.length === 0) ||
-                (currentStep === 1 && selectedDatasets.length === 0)
+                (currentStep === 2 && selectedDatasets.length === 0)
               }
               onClick={() => {
-                if (currentStep === 1) {
+                if (currentStep === 2) {
                   startEvaluation();
                 } else {
                   setCurrentStep(currentStep + 1);
@@ -861,7 +906,7 @@ const EvaluationPage = () => {
               }}
               loading={loading}
             >
-              {currentStep === 1 ? '开始评测' : '下一步'}
+              {currentStep === 2 ? '开始评测' : '下一步'}
             </Button>
           </Space>
         </Card>
@@ -1028,8 +1073,60 @@ const EvaluationPage = () => {
           </Form.Item>
         </Form>
       </Modal>
+      <Modal
+  title="添加自定义模型"
+  open={addModelModalVisible}
+  onCancel={() => {
+    setAddModelModalVisible(false);
+    addModelForm.resetFields();
+  }}
+  onOk={() => {
+    addModelForm.submit();
+  }}
+>
+  <Form
+    form={addModelForm}
+    layout="vertical"
+    onFinish={(values) => {
+      console.log('新增模型:', values);
+
+      // 👇 这里只做演示：把模型名加进选择列表
+      const newModelName = values.name;
+
+      setSelectedModels(prev => [...prev, newModelName]);
+
+      message.success(`已添加模型: ${newModelName}`);
+
+      setAddModelModalVisible(false);
+      addModelForm.resetFields();
+    }}
+  >
+    <Form.Item
+      name="name"
+      label="模型名称"
+      rules={[{ required: true, message: '请输入模型名称' }]}
+    >
+      <Input placeholder="例如：my-custom-model" />
+    </Form.Item>
+
+    <Form.Item
+      name="kpi"
+      label="API"
+    >
+      <Input placeholder="例如：sk-XXXX" />
+    </Form.Item>
+
+    <Form.Item
+      name="route"
+      label="路由"
+    >
+      <Input placeholder="例如：/api/v1/chat" />
+    </Form.Item>
+  </Form>
+</Modal>
     </div>
   );
 };
+
 
 export default EvaluationPage;

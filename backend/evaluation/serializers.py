@@ -100,6 +100,14 @@ class CreateEvaluationTaskSerializer(serializers.Serializer):
         required=False,
         help_text="任务优先级"
     )
+    model_name = serializers.CharField(required=False, allow_blank=True)
+    dataset_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=False,
+        allow_empty=True
+    )
+    config = serializers.DictField(required=False)
+    run_async = serializers.BooleanField(required=False, default=True)
 
     def validate_config_id(self, value):
         try:

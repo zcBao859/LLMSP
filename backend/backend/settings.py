@@ -48,6 +48,8 @@ INSTALLED_APPS = [
     # 自定义应用
     "chat",
 "evaluation",  # 添加评测应用
+"openai_api",  # 添加 openai_api 应用
+    'subjective'  #主观评测
 ]
 
 MIDDLEWARE = [
@@ -59,6 +61,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "openai_api.middleware.RequestLoggingMiddleware",  # 添加 openai_api 的中间件
 ]
 
 ROOT_URLCONF = "backend.urls"
@@ -233,15 +236,15 @@ DEEPSEEK_DEFAULT_MODEL = os.getenv('DEEPSEEK_DEFAULT_MODEL', 'deepseek-chat')
 DEFAULT_AI_PROVIDER = os.getenv('DEFAULT_AI_PROVIDER', 'deepseek')
 
 # Celery配置
-CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', 'redis://localhost:6379/0')
-CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND', 'redis://localhost:6379/0')
+CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', 'redis://localhost:16379/0')
+CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND', 'redis://localhost:16379/0')
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = TIME_ZONE
 
-CELERY_TASK_SOFT_TIME_LIMIT = 300  # 5分钟软超时
-CELERY_TASK_TIME_LIMIT = 600  # 10分钟硬超时
+CELERY_TASK_SOFT_TIME_LIMIT = 3600  # 5分钟软超时
+CELERY_TASK_TIME_LIMIT = 4000  # 10分钟硬超时
 CELERY_TASK_ACKS_LATE = True
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 # 添加评测相关配置

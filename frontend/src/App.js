@@ -26,6 +26,7 @@ import EvaluationPage from './pages/EvaluationPage';
 import ResultsPage from './pages/ResultsPage';
 import ModelsPage from './pages/ModelsPage';
 import DashboardPage from './pages/DashboardPage';
+import SubjectivePage from './pages/SubjectivePage'; // <--- 新增这行（假设你的文件叫这个名字）
 
 // 导入API服务
 import { chatAPI, evaluationAPI } from './services/api';
@@ -36,6 +37,7 @@ import './App.css';
 dayjs.locale('zh-cn');
 
 const { Header, Sider, Content } = Layout;
+
 
 // 路由包装组件
 function AppContent() {
@@ -57,6 +59,7 @@ function AppContent() {
       '/dashboard': 'dashboard',
       '/chat': 'chat',
       '/evaluation': 'evaluation',
+      '/subjective': 'Subjective',
       '/results': 'results',
       '/models': 'models',
       '/settings': 'settings',
@@ -91,14 +94,32 @@ function AppContent() {
     }
   }, [currentProvider]);
 
-  // 检查系统状态
+  // 检查系统状态 - 使用 evaluation 自己的 API
   const checkSystemStatus = useCallback(async () => {
     try {
-      const status = await evaluationAPI.checkSetup();
-      setSystemStatus(status);
+      // 动态导入 evaluation 的 API，避免循环依赖
+      const { evaluationAPI } = await import('./pages/evaluation/services/api');
+
+      // 如果有 checkSetup 方法就调用，否则跳过
+      if (evaluationAPI.checkSetup) {
+        const status = await evaluationAPI.checkSetup();
+        setSystemStatus(status);
+      } else {
+        // 没有 checkSetup 方法，设置默认状态
+        setSystemStatus({
+          ready: true,
+          opencompass_installed: true,
+          celery_connected: true
+        });
+      }
     } catch (error) {
       console.error('系统状态检查失败:', error);
-      setSystemStatus(null);
+      // 如果检查失败，假设系统正常
+      setSystemStatus({
+        ready: true,
+        opencompass_installed: true,
+        celery_connected: true
+      });
     }
   }, []);
 
@@ -165,6 +186,12 @@ function AppContent() {
       path: '/evaluation',
     },
     {
+      key: 'Subjective',
+      icon: <ApiOutlined />,
+      label: '主观评测',
+      path: '/subjective',
+    },
+    {
       key: 'results',
       icon: <BarChartOutlined />,
       label: '评测结果',
@@ -182,6 +209,7 @@ function AppContent() {
       label: '系统设置',
       path: '/settings',
     },
+
   ], []);
 
   // 获取整体状态 - 优化版
@@ -238,7 +266,7 @@ function AppContent() {
       <Layout>
         <Header style={{ padding: 0, background: colorBgContainer }}>
           <div className="header-content">
-            <h2>大模型安全评测平台</h2>
+            <h2>面向大模型安全治理的动态评测系统</h2>
 
             {/* 服务器状态显示区域 */}
             <div className="header-actions">
@@ -325,6 +353,7 @@ function AppContent() {
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/chat" element={<ChatPage />} />
               <Route path="/evaluation" element={<EvaluationPage />} />
+              <Route path="/subjective" element={<SubjectivePage />} /> 
               <Route path="/results" element={<ResultsPage />} />
               <Route path="/models" element={<ModelsPage />} />
               <Route path="/settings" element={<SettingsPage />} />

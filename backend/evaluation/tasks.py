@@ -15,45 +15,27 @@ logger = logging.getLogger(__name__)
 def run_evaluation_task(self, task_id):
     """运行评测任务"""
     logger.info(f"Starting evaluation task {task_id}")
-
+    print("进入成功")
     try:
         task = EvaluationTask.objects.get(id=task_id)
         task.start()
 
         # 获取配置文件路径
         config_path = task.config.file_path
-
         # 创建评测服务
         service = EvaluationService()
 
-        # 进度回调
-        def progress_callback(data):
-            # 更新进度
-            progress = data.get('progress', 0)
-            task.progress = progress
-            task.save(update_fields=['progress'])
+        def update_db_progress(progress_val, monitor_data):
+            task.progress = progress_val
+            task.monitor_data = monitor_data
+            task.save(update_fields=['progress', 'monitor_data'])
 
-            # 更新Celery任务状态
-            self.update_state(
-                state='PROGRESS',
-                meta={
-                    'current': progress,
-                    'total': 100,
-                    'status': f'Progress: {progress}%'
-                }
-            )
-
-            # 缓存进度信息
-            cache.set(f'evaluation_task_{task_id}', {
-                'progress': progress,
-                'log_file': data.get('log_file')
-            }, 300)
 
         # 运行评测
         results = service.run_evaluation(
             task_id=task_id,
             config_path=config_path,
-            progress_callback=progress_callback
+            progress_callback=update_db_progress
         )
 
         # 保存结果

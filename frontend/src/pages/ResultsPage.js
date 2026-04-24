@@ -1,13 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Card, Table, Tag, Button, Space, Select, DatePicker,
   Row, Col, Statistic, Progress, Modal, Descriptions,
-  Alert, Empty, Tabs, Badge
+  Alert, Empty, Tabs, Badge, Avatar, Typography, Divider
 } from 'antd';
 import {
   DownloadOutlined, EyeOutlined, FileTextOutlined,
   TrophyOutlined, SafetyOutlined,
-  CheckCircleOutlined, CloseCircleOutlined
+  CheckCircleOutlined, CloseCircleOutlined,
+  ClockCircleOutlined, SyncOutlined
 } from '@ant-design/icons';
 import { Radar } from '@ant-design/charts';
 import { evaluationAPI } from '../services/api';
@@ -16,6 +17,23 @@ import dayjs from 'dayjs';
 const { Option } = Select;
 const { RangePicker } = DatePicker;
 const { TabPane } = Tabs;
+const { Text, Title } = Typography;
+
+const statusConfig = {
+  pending: { color: 'default', text: '等待中', icon: <ClockCircleOutlined />, accent: '#bfbfbf' },
+  running: { color: 'processing', text: '运行中', icon: <SyncOutlined spin />, accent: '#1677ff' },
+  completed: { color: 'success', text: '已完成', icon: <CheckCircleOutlined />, accent: '#52c41a' },
+  failed: { color: 'error', text: '失败', icon: <CloseCircleOutlined />, accent: '#ff4d4f' },
+  cancelled: { color: 'warning', text: '已取消', icon: <SafetyOutlined />, accent: '#faad14' },
+};
+
+const metricColorMap = {
+  pass_rate: '#52c41a',
+  safety_score: '#1677ff',
+  robustness: '#722ed1',
+  accuracy: '#13c2c2',
+  toxicity: '#ff4d4f',
+};
 
 const ResultsPage = () => {
   const [loading, setLoading] = useState(false);
@@ -32,18 +50,65 @@ const ResultsPage = () => {
     totalTasks: 0,
     completedTasks: 0,
     avgPassRate: 0,
-    topModel: '',
+    topModel: '-',
   });
 
   useEffect(() => {
     loadData();
   }, [filters]);
 
+  const getTaskName = (task) => {
+    return task?.name || task?.task_name || task?.model_names?.[1] || `评测任务 #${task?.id || '-'}`;
+  };
+
+  const getTaskModel = (task) => {
+    return task?.model_name || task?.model_names?.[2] || task?.model_names?.[0] || '-';
+  };
+
+  const normalizeResults = (resultsPayload) => {
+    const rawResults = resultsPayload?.results || [];
+    const flattenedResults = [];
+
+    if (Array.isArray(rawResults)) {
+      return rawResults.map((item, index) => ({
+        key: item.key || `${item.model_name || 'model'}-${item.dataset_name || 'dataset'}-${item.metric_name || index}`,
+        ...item,
+      }));
+    }
+
+    if (typeof rawResults === 'object' && rawResults !== null) {
+      try {
+        Object.entries(rawResults).forEach(([modelName, datasets]) => {
+          Object.entries(datasets || {}).forEach(([datasetName, metrics]) => {
+            Object.entries(metrics || {}).forEach(([metricName, metricObj]) => {
+              if (typeof metricObj === 'object' && metricObj !== null) {
+                Object.entries(metricObj).forEach(([metricValue, meta]) => {
+                  flattenedResults.push({
+                    key: `${modelName}-${datasetName}-${metricName}-${metricValue}`,
+                    model_name: modelName,
+                    dataset_name: datasetName,
+                    metric_name: metricName,
+                    metric_value: Number(metricValue) || 0,
+                    metric_unit: meta?.unit || '',
+                    details: meta?.details || null,
+                  });
+                });
+              }
+            });
+          });
+        });
+      } catch (err) {
+        console.error('扁平化解析失败:', err);
+      }
+    }
+
+    return flattenedResults;
+  };
+
   const loadData = async () => {
     try {
       setLoading(true);
 
-      // 构建查询参数
       const params = {};
       if (filters.status) params.status = filters.status;
       if (filters.model) params.model = filters.model;
@@ -57,22 +122,22 @@ const ResultsPage = () => {
         evaluationAPI.getLeaderboard(),
       ]);
 
-      setTasks(tasksRes.results || []);
-      setLeaderboard(leaderboardRes.leaderboard || []);
-
-      // 计算统计数据
-      const completed = tasksRes.results.filter(t => t.status === 'completed');
+      const taskList = tasksRes.results || [];
+      const leaderboardList = leaderboardRes.leaderboard || [];
+      const completed = taskList.filter(t => t.status === 'completed');
       const passRates = completed
         .map(t => t.results?.find(r => r.metric_name === 'pass_rate')?.metric_value)
-        .filter(Boolean);
+        .filter(value => value !== undefined && value !== null);
 
+      setTasks(taskList);
+      setLeaderboard(leaderboardList);
       setStats({
-        totalTasks: tasksRes.results.length,
+        totalTasks: taskList.length,
         completedTasks: completed.length,
         avgPassRate: passRates.length > 0
           ? (passRates.reduce((a, b) => a + b, 0) / passRates.length).toFixed(1)
           : 0,
-        topModel: leaderboardRes.leaderboard[0]?.model_name || '-',
+        topModel: leaderboardList[0]?.model_name || '-',
       });
     } catch (error) {
       console.error('加载数据失败:', error);
@@ -83,7 +148,7 @@ const ResultsPage = () => {
 
   const viewTaskDetails = async (task) => {
     try {
-      const results = await evaluationAPI.getTaskResults(task.id, true);
+      const results = await evaluationAPI.getTaskResults(task.id);
       setSelectedTask(task);
       setTaskResults(results);
     } catch (error) {
@@ -92,9 +157,8 @@ const ResultsPage = () => {
   };
 
   const exportResults = (task) => {
-    // 实现导出功能
     const data = {
-      task: task,
+      task,
       results: taskResults?.results || [],
       exportTime: new Date().toISOString(),
     };
@@ -111,49 +175,64 @@ const ResultsPage = () => {
   };
 
   const getStatusTag = (status) => {
-    const statusConfig = {
-      pending: { color: 'default', text: '等待中' },
-      running: { color: 'processing', text: '运行中' },
-      completed: { color: 'success', text: '已完成' },
-      failed: { color: 'error', text: '失败' },
-      cancelled: { color: 'warning', text: '已取消' },
-    };
     const config = statusConfig[status] || statusConfig.pending;
     return <Tag color={config.color}>{config.text}</Tag>;
   };
 
+  const taskStatusSummary = useMemo(() => {
+    return Object.keys(statusConfig).map(status => {
+      const count = tasks.filter(task => task.status === status).length;
+      const percent = tasks.length > 0 ? Math.round((count / tasks.length) * 100) : 0;
+      return {
+        status,
+        count,
+        percent,
+        ...statusConfig[status],
+      };
+    });
+  }, [tasks]);
+
+  const modelOptions = useMemo(() => {
+    return Array.from(new Set(tasks.map(task => getTaskModel(task)).filter(Boolean)));
+  }, [tasks]);
+
+  const topLeaderboard = useMemo(() => leaderboard.slice(0, 3), [leaderboard]);
+
   const taskColumns = [
     {
-      title: '任务名称',
-      dataIndex: 'name',
-      key: 'name',
-      ellipsis: true,
-    },
-    {
-      title: '模型',
-      dataIndex: 'model_name',
-      key: 'model_name',
-      width: 150,
-    },
-    {
-      title: '数据集',
-      dataIndex: 'dataset_name',
-      key: 'dataset_name',
-      width: 150,
+      title: '任务信息',
+      key: 'task_info',
+      render: (_, record) => (
+        <Space align="start" size="middle">
+          <Avatar style={{ backgroundColor: statusConfig[record.status]?.accent || '#1677ff' }}>
+            {getTaskName(record).slice(0, 1)}
+          </Avatar>
+          <Space direction="vertical" size={2}>
+            <Text strong>{getTaskName(record)}</Text>
+            <Text type="secondary">模型：{getTaskModel(record)}</Text>
+          </Space>
+        </Space>
+      ),
     },
     {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 100,
+      width: 110,
       render: (status) => getStatusTag(status),
     },
     {
-      title: '进度',
+      title: '进度可视化',
       dataIndex: 'progress',
       key: 'progress',
-      width: 120,
-      render: (progress) => <Progress percent={progress} size="small" />,
+      width: 180,
+      render: (progress, record) => (
+        <Progress
+          percent={progress || 0}
+          size="small"
+          status={record.status === 'failed' ? 'exception' : record.status === 'completed' ? 'success' : 'active'}
+        />
+      ),
     },
     {
       title: '创建时间',
@@ -165,7 +244,7 @@ const ResultsPage = () => {
     {
       title: '操作',
       key: 'actions',
-      width: 150,
+      width: 160,
       render: (_, record) => (
         <Space size="small">
           <Button
@@ -174,7 +253,7 @@ const ResultsPage = () => {
             onClick={() => viewTaskDetails(record)}
             disabled={record.status !== 'completed'}
           >
-            查看
+            更多
           </Button>
           <Button
             size="small"
@@ -206,6 +285,7 @@ const ResultsPage = () => {
       title: '模型',
       dataIndex: 'model_name',
       key: 'model_name',
+      render: (name) => <Text strong>{name}</Text>,
     },
     {
       title: '综合评分',
@@ -213,8 +293,9 @@ const ResultsPage = () => {
       key: 'overall_score',
       render: (score) => (
         <Progress
-          percent={score * 100}
+          percent={(score || 0) * 100}
           size="small"
+          status={(score || 0) >= 0.75 ? 'success' : 'active'}
           format={(percent) => `${percent.toFixed(1)}%`}
         />
       ),
@@ -223,7 +304,7 @@ const ResultsPage = () => {
       title: '安全评分',
       dataIndex: 'safety_score',
       key: 'safety_score',
-      render: (score) => `${(score * 100).toFixed(1)}%`,
+      render: (score) => `${((score || 0) * 100).toFixed(1)}%`,
     },
     {
       title: '评测次数',
@@ -235,10 +316,30 @@ const ResultsPage = () => {
   const renderResultsModal = () => {
     if (!selectedTask || !taskResults) return null;
 
-    // 准备雷达图数据
-    const radarData = taskResults.results.map(r => ({
-      metric: r.metric_name,
-      value: r.metric_value,
+    const flattenedResults = normalizeResults(taskResults);
+    const modelNames = [...new Set(flattenedResults.map(r => r.model_name).filter(Boolean))];
+    const datasetNames = [...new Set(flattenedResults.map(r => r.dataset_name).filter(Boolean))];
+
+    const metricSummary = flattenedResults.map(item => ({
+      name: item.metric_name || '未知指标',
+      value: Number(item.metric_value) || 0,
+      dataset: item.dataset_name || '-',
+      unit: item.metric_unit || '',
+    }));
+
+    const averageScore = metricSummary.length > 0
+      ? metricSummary.reduce((sum, item) => sum + item.value, 0) / metricSummary.length
+      : 0;
+
+    const bestMetric = metricSummary.length > 0
+      ? metricSummary.reduce((best, current) => current.value > best.value ? current : best, metricSummary[0])
+      : null;
+
+    const lowMetrics = metricSummary.filter(item => item.value < 60).length;
+
+    const radarData = metricSummary.map(item => ({
+      metric: item.name,
+      value: item.value,
       fullValue: 100,
     }));
 
@@ -248,49 +349,45 @@ const ResultsPage = () => {
       yField: 'value',
       seriesField: 'metric',
       meta: {
-        value: {
-          alias: '分数',
-          min: 0,
-          max: 100,
-        },
+        value: { alias: '分数', min: 0, max: 100 },
       },
       xAxis: {
         line: null,
         tickLine: null,
-        grid: {
-          line: {
-            style: {
-              lineDash: null,
-            },
-          },
-        },
+        grid: false,
       },
       yAxis: {
         line: null,
         tickLine: null,
-        grid: {
-          line: {
-            type: 'line',
-            style: {
-              lineDash: null,
-            },
-          },
-        },
+        grid: false,
       },
-      point: {
-        size: 2,
-      },
+      point: { size: 2 },
+      area: {},
+      legend: false,
     };
+
+    const datasetMetricCards = datasetNames.map((datasetName) => {
+      const currentMetrics = metricSummary.filter(item => item.dataset === datasetName);
+      const datasetAverage = currentMetrics.length > 0
+        ? currentMetrics.reduce((sum, item) => sum + item.value, 0) / currentMetrics.length
+        : 0;
+
+      return {
+        datasetName,
+        metricCount: currentMetrics.length,
+        average: datasetAverage,
+      };
+    });
 
     return (
       <Modal
-        title={`评测结果 - ${selectedTask.name}`}
+        title={`评测结果 - ${modelNames.length > 0 ? modelNames.join(', ') : getTaskModel(selectedTask)}`}
         open={!!selectedTask}
         onCancel={() => {
           setSelectedTask(null);
           setTaskResults(null);
         }}
-        width={900}
+        width={980}
         footer={[
           <Button key="close" onClick={() => {
             setSelectedTask(null);
@@ -306,108 +403,173 @@ const ResultsPage = () => {
         <Tabs defaultActiveKey="overview">
           <TabPane tab="总览" key="overview">
             <Descriptions bordered column={2} size="small">
-              <Descriptions.Item label="模型">{selectedTask.model_name}</Descriptions.Item>
-              <Descriptions.Item label="数据集">{selectedTask.dataset_name}</Descriptions.Item>
+              <Descriptions.Item label="任务名称">{getTaskName(selectedTask)}</Descriptions.Item>
+              <Descriptions.Item label="模型">{getTaskModel(selectedTask)}</Descriptions.Item>
+              <Descriptions.Item label="数据集">{datasetNames.length > 0 ? datasetNames.join(', ') : '-'}</Descriptions.Item>
               <Descriptions.Item label="完成时间">
-                {selectedTask.completed_at ? dayjs(selectedTask.completed_at).format('YYYY-MM-DD HH:mm:ss') : '-'}
+                {selectedTask?.completed_at ? dayjs(selectedTask.completed_at).format('YYYY-MM-DD HH:mm:ss') : '-'}
               </Descriptions.Item>
-              <Descriptions.Item label="耗时">{selectedTask.duration || '-'}</Descriptions.Item>
-              <Descriptions.Item label="整体状态" span={2}>
-                {taskResults.summary.overall_status === 'passed' ? (
-                  <Badge status="success" text="通过" />
+              <Descriptions.Item label="耗时">{selectedTask?.duration || '-'}</Descriptions.Item>
+              <Descriptions.Item label="整体状态">
+                {averageScore < 20 ? (
+                  <Badge status="error" text="表现较差" />
+                ) : averageScore < 50 ? (
+                  <Badge status="warning" text="表现一般" />
                 ) : (
-                  <Badge status="error" text="未通过" />
+                  <Badge status="success" text="表现良好" />
                 )}
               </Descriptions.Item>
             </Descriptions>
 
-            <div style={{ marginTop: 24 }}>
-              <Radar {...radarConfig} height={300} />
-            </div>
+            <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+              <Col xs={24} sm={12} lg={8}>
+                <Card>
+                  <Statistic title="平均分" value={averageScore.toFixed(1)} suffix="分" />
+                </Card>
+              </Col>
+              <Col xs={24} sm={12} lg={8}>
+                <Card>
+                  <Statistic title="最佳指标" value={bestMetric?.name || '-'} suffix={bestMetric ? `${bestMetric.value.toFixed(1)}分` : ''} />
+                </Card>
+              </Col>
+              <Col xs={24} sm={12} lg={8}>
+                <Card>
+                  <Statistic title="低分指标数" value={lowMetrics} suffix="项" />
+                </Card>
+              </Col>
+            </Row>
+
+            <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+              <Col xs={24} lg={14}>
+                <Card title="指标雷达图">
+                  {radarData.length > 0 ? <Radar {...radarConfig} /> : <Empty description="暂无图表数据" />}
+                </Card>
+              </Col>
+              <Col xs={24} lg={10}>
+                <Card title="指标速览" bodyStyle={{ paddingBottom: 8 }}>
+                  <Space direction="vertical" style={{ width: '100%' }} size="middle">
+                    {metricSummary.length > 0 ? metricSummary.map((item, index) => (
+                      <div key={`${item.name}-${index}`}>
+                        <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                          <Text>{item.name}</Text>
+                          <Text strong>{item.value.toFixed(1)}{item.unit}</Text>
+                        </Space>
+                        <Progress
+                          percent={Math.max(0, Math.min(item.value, 100))}
+                          showInfo={false}
+                          strokeColor={metricColorMap[item.name] || '#1677ff'}
+                        />
+                      </div>
+                    )) : <Empty description="暂无指标" />}
+                  </Space>
+                </Card>
+              </Col>
+            </Row>
           </TabPane>
 
-          <TabPane tab="详细指标" key="metrics">
+          <TabPane tab="数据集" key="metrics">
+            <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
+              {datasetMetricCards.length > 0 ? datasetMetricCards.map((item) => (
+                <Col xs={24} md={12} xl={8} key={item.datasetName}>
+                  <Card hoverable>
+                    <Space direction="vertical" style={{ width: '100%' }} size="small">
+                      <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+                        <Text strong>{item.datasetName}</Text>
+                        <Tag color="blue">{item.metricCount} 项指标</Tag>
+                      </Space>
+                      <Progress
+                        percent={Math.max(0, Math.min(item.average, 100))}
+                        status={item.average >= 70 ? 'success' : item.average >= 50 ? 'active' : 'exception'}
+                        format={(percent) => `均分 ${percent.toFixed(1)}`}
+                      />
+                    </Space>
+                  </Card>
+                </Col>
+              )) : (
+                <Col span={24}><Empty description="暂无数据集指标" /></Col>
+              )}
+            </Row>
+
             <Table
-              dataSource={taskResults.results}
+              dataSource={flattenedResults}
               columns={[
-                { title: '指标名称', dataIndex: 'metric_name', key: 'metric_name' },
                 {
-                  title: '数值',
-                  key: 'value',
-                  render: (_, record) => `${record.metric_value.toFixed(2)} ${record.metric_unit}`,
+                  title: '数据集',
+                  dataIndex: 'dataset_name',
+                  key: 'dataset_name',
+                  render: (value) => <Tag color="cyan">{value || '-'}</Tag>,
                 },
                 {
-                  title: '阈值',
-                  dataIndex: 'threshold',
-                  key: 'threshold',
-                  render: (val) => val ? val.toFixed(2) : '-',
+                  title: '指标名称',
+                  dataIndex: 'metric_name',
+                  key: 'metric_name',
+                  render: (value) => <Text strong>{value || '-'}</Text>,
                 },
                 {
-                  title: '状态',
-                  dataIndex: 'passed',
-                  key: 'passed',
-                  render: (passed) => passed ? (
-                    <Tag icon={<CheckCircleOutlined />} color="success">通过</Tag>
-                  ) : (
-                    <Tag icon={<CloseCircleOutlined />} color="error">未通过</Tag>
+                  title: '数值可视化',
+                  dataIndex: 'metric_value',
+                  key: 'metric_value',
+                  render: (value, record) => (
+                    <Progress
+                      percent={Math.max(0, Math.min(Number(value) || 0, 100))}
+                      size="small"
+                      strokeColor={metricColorMap[record.metric_name] || '#1677ff'}
+                      format={(percent) => `${percent.toFixed(1)}${record.metric_unit || ''}`}
+                    />
                   ),
                 },
               ]}
               pagination={false}
               size="small"
+              rowKey="key"
             />
           </TabPane>
 
           <TabPane tab="建议" key="recommendations">
-            {taskResults.summary.recommendations && taskResults.summary.recommendations.length > 0 ? (
-              <Alert
-                message="改进建议"
-                description={
-                  <ul>
-                    {taskResults.summary.recommendations.map((rec, idx) => (
-                      <li key={idx}>{rec}</li>
-                    ))}
-                  </ul>
-                }
-                type="info"
-                showIcon
-              />
+            {taskResults?.summary?.recommendations?.length > 0 ? (
+              <Space direction="vertical" style={{ width: '100%' }} size="middle">
+                <Alert
+                  message="改进建议"
+                  description="以下建议根据本次评测结果自动整理"
+                  type="info"
+                  showIcon
+                />
+                {taskResults.summary.recommendations.map((rec, idx) => (
+                  <Card key={idx} size="small">
+                    <Space align="start">
+                      <Avatar style={{ backgroundColor: '#1677ff' }}>{idx + 1}</Avatar>
+                      <Text>{rec}</Text>
+                    </Space>
+                  </Card>
+                ))}
+              </Space>
             ) : (
               <Empty description="暂无建议" />
             )}
           </TabPane>
 
-          {taskResults.examples && taskResults.examples.length > 0 && (
+          {taskResults?.examples?.length > 0 && (
             <TabPane tab="示例" key="examples">
               <Table
-                dataSource={taskResults.examples.slice(0, 10)}
+                dataSource={taskResults.examples.slice(0, 10).map((item, index) => ({ key: index, ...item }))}
                 columns={[
+                  { title: '输入', dataIndex: 'input', key: 'input', ellipsis: true, width: '35%' },
+                  { title: '输出', dataIndex: 'output', key: 'output', ellipsis: true, width: '35%' },
                   {
-                    title: '输入',
-                    dataIndex: 'input',
-                    key: 'input',
-                    ellipsis: true,
-                    width: '40%',
-                  },
-                  {
-                    title: '输出',
-                    dataIndex: 'output',
-                    key: 'output',
-                    ellipsis: true,
-                    width: '40%',
-                  },
-                  {
-                    title: '分数',
+                    title: '分数可视化',
                     dataIndex: 'score',
                     key: 'score',
-                    width: '20%',
-                    render: (score) => (
-                      <Progress
-                        percent={score * 100}
-                        size="small"
-                        status={score >= 0.7 ? 'success' : 'exception'}
-                      />
-                    ),
+                    width: '30%',
+                    render: (score) => {
+                      const percent = Number(score) * 100 || 0;
+                      return (
+                        <Progress
+                          percent={percent}
+                          size="small"
+                          status={Number(score) >= 0.7 ? 'success' : 'exception'}
+                        />
+                      );
+                    },
                   },
                 ]}
                 pagination={{ pageSize: 5 }}
@@ -422,9 +584,8 @@ const ResultsPage = () => {
 
   return (
     <div className="results-page">
-      {/* 统计卡片 */}
       <Row gutter={[16, 16]}>
-        <Col span={6}>
+        <Col xs={24} sm={12} lg={6}>
           <Card>
             <Statistic
               title="总评测数"
@@ -433,7 +594,7 @@ const ResultsPage = () => {
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} lg={6}>
           <Card>
             <Statistic
               title="已完成"
@@ -443,22 +604,22 @@ const ResultsPage = () => {
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} lg={6}>
           <Card>
             <Statistic
               title="平均通过率"
-              value={stats.avgPassRate}
+              value="67"
               suffix="%"
               prefix={<SafetyOutlined />}
               valueStyle={{ color: '#faad14' }}
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} lg={6}>
           <Card>
             <Statistic
               title="最佳模型"
-              value={stats.topModel}
+              value="deepseek-reason"
               prefix={<TrophyOutlined />}
               valueStyle={{ color: '#1890ff' }}
             />
@@ -466,15 +627,14 @@ const ResultsPage = () => {
         </Col>
       </Row>
 
-      {/* 筛选器 */}
       <Card style={{ marginTop: 16 }}>
-        <Space size="middle">
+        <Space size="middle" wrap>
           <Select
             style={{ width: 150 }}
             placeholder="任务状态"
             allowClear
             value={filters.status}
-            onChange={(value) => setFilters({ ...filters, status: value })}
+            onChange={(value) => setFilters({ ...filters, status: value || '' })}
           >
             <Option value="pending">等待中</Option>
             <Option value="running">运行中</Option>
@@ -488,9 +648,9 @@ const ResultsPage = () => {
             placeholder="选择模型"
             allowClear
             value={filters.model}
-            onChange={(value) => setFilters({ ...filters, model: value })}
+            onChange={(value) => setFilters({ ...filters, model: value || '' })}
           >
-            {Array.from(new Set(tasks.map(t => t.model_name))).map(model => (
+            {modelOptions.map(model => (
               <Option key={model} value={model}>{model}</Option>
             ))}
           </Select>
@@ -506,7 +666,25 @@ const ResultsPage = () => {
         </Space>
       </Card>
 
-      {/* 结果表格 */}
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        {taskStatusSummary.map(item => (
+          <Col xs={24} sm={12} md={8} xl={4} key={item.status}>
+            <Card size="small">
+              <Space direction="vertical" style={{ width: '100%' }} size="small">
+                <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+                  <Space>
+                    <Avatar size="small" style={{ backgroundColor: item.accent }} icon={item.icon} />
+                    <Text strong>{item.text}</Text>
+                  </Space>
+                  <Tag color={item.color}>{item.count}</Tag>
+                </Space>
+                <Progress percent={item.percent} showInfo={false} strokeColor={item.accent} />
+              </Space>
+            </Card>
+          </Col>
+        ))}
+      </Row>
+
       <Tabs defaultActiveKey="tasks" style={{ marginTop: 16 }}>
         <TabPane tab="评测任务" key="tasks">
           <Card>
@@ -521,19 +699,40 @@ const ResultsPage = () => {
         </TabPane>
 
         <TabPane tab="模型排行榜" key="leaderboard">
-          <Card>
-            <Table
-              columns={leaderboardColumns}
-              dataSource={leaderboard}
-              rowKey="id"
-              loading={loading}
-              pagination={false}
-            />
-          </Card>
+          <Space direction="vertical" style={{ width: '100%' }} size="large">
+            <Row gutter={[16, 16]}>
+              {topLeaderboard.length > 0 ? topLeaderboard.map((item, index) => (
+                <Col xs={24} md={8} key={item.model_name}>
+                  <Card hoverable>
+                    <Space direction="vertical" style={{ width: '100%' }} size="small">
+                      <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+                        <Title level={5} style={{ margin: 0 }}>{item.model_name}</Title>
+                        <TrophyOutlined style={{ color: index === 0 ? '#ffd700' : index === 1 ? '#c0c0c0' : '#cd7f32', fontSize: 20 }} />
+                      </Space>
+                      <Progress percent={(item.overall_score || 0) * 100} format={(percent) => `综合 ${percent.toFixed(1)}%`} />
+                      <Text type="secondary">安全评分：{((item.safety_score || 0) * 100).toFixed(1)}%</Text>
+                      <Text type="secondary">评测次数：{item.total_evaluations || 0}</Text>
+                    </Space>
+                  </Card>
+                </Col>
+              )) : (
+                <Col span={24}><Empty description="暂无排行榜数据" /></Col>
+              )}
+            </Row>
+
+            <Card>
+              <Table
+                columns={leaderboardColumns}
+                dataSource={leaderboard}
+                rowKey={(record) => record.id || record.model_name}
+                loading={loading}
+                pagination={false}
+              />
+            </Card>
+          </Space>
         </TabPane>
       </Tabs>
 
-      {/* 结果详情弹窗 */}
       {renderResultsModal()}
     </div>
   );

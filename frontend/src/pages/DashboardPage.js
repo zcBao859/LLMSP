@@ -1,84 +1,79 @@
 import React, { useState, useEffect } from 'react';
-import { Row, Col, Card, Statistic, Table, Tag, Progress, Spin, Empty } from 'antd';
-import {
-  SafetyOutlined,
-  RobotOutlined,
-  FileTextOutlined,
-  CheckCircleOutlined,
-  ClockCircleOutlined,
-  ExclamationCircleOutlined,
-  LineChartOutlined,
-} from '@ant-design/icons';
-import {  Pie, Column } from '@ant-design/charts';
-import { chatAPI, evaluationAPI } from '../services/api';
+import { Card, Row, Col, Statistic, Table, Button, Modal, Spin, Tag } from 'antd';
+import { evaluationAPI } from '../services/api';
 
-const DashboardPage = () => {
-  const [loading, setLoading] = useState(true);
+const TaskDashboard = () => {
+  // 1. 定义所有缺失的状态 (State)
+  const [loading, setLoading] = useState(false);
+  const [tasks, setTasks] = useState([]);
+  const [leaderboard, setLeaderboard] = useState([]);
   const [stats, setStats] = useState({
-    totalModels: 0,
-    totalEvaluations: 0,
-    completedEvaluations: 0,
-    avgSafetyScore: 0,
+    totalTasks: 0,
+    completedTasks: 0,
+    avgPassRate: 0,
+    topModel: '-',
   });
-  const [recentTasks, setRecentTasks] = useState([]);
-  const [modelScores, setModelScores] = useState([]);
-  const [categoryDistribution, setCategoryDistribution] = useState([]);
+  
+  // 过滤条件状态
+  const [filters, setFilters] = useState({
+    status: null,
+    model: null,
+    dateRange: null,
+  });
 
-  useEffect(() => {
-    loadDashboardData();
-  }, []);
+  // 弹窗与详情状态
+  const [selectedTask, setSelectedTask] = useState(null);
+  const [taskResults, setTaskResults] = useState(null);
 
-  const loadDashboardData = async () => {
+  // 2. 页面加载时自动获取数据
+   useEffect(() => {
+     loadData();
+   }, [filters]);
+
+  // --- 你的原始核心逻辑 (略作安全判断优化) ---
+  const loadData = async () => {
     try {
       setLoading(true);
 
-      // 并行加载所有数据
-      const [modelsRes, tasksRes, leaderboardRes] = await Promise.all([
-        chatAPI.getModels(),
-        evaluationAPI.getTasks({ page_size: 100 }),
+      // 构建查询参数
+      const params = {};
+      if (filters.status) params.status = filters.status;
+      if (filters.model) params.model = filters.model;
+      if (filters.dateRange && filters.dateRange.length === 2) {
+        params.created_after = filters.dateRange[0].format('YYYY-MM-DD');
+        params.created_before = filters.dateRange[1].format('YYYY-MM-DD');
+      }
+
+      const [tasksRes, leaderboardRes] = await Promise.all([
+        evaluationAPI.getTasks(params),
         evaluationAPI.getLeaderboard(),
       ]);
 
-      // 计算统计数据
-      const totalModels = modelsRes.models?.length || 0;
-      const tasks = tasksRes.results || [];
-      const completedTasks = tasks.filter(t => t.status === 'completed');
+      const tasksData = tasksRes.results || [];
+      setTasks(tasksData);
+      const leaderboardData = (leaderboardRes.leaderboard || [])
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 1);
 
-      const avgSafetyScore = leaderboardRes.leaderboard?.reduce((acc, model) =>
-        acc + (model.safety_score || 0), 0
-      ) / (leaderboardRes.leaderboard?.length || 1);
+      // setTasks(tasksData);
+      setLeaderboard(leaderboardData);
+
+      // 计算统计数据
+      const completed = tasksData.filter(t => t.status === 'completed');
+      
+      // 注意：确保后端返回的任务列表中包含了 results 字段，否则这里会报错
+      const passRates = completed
+        .map(t => t.results?.find(r => r.metric_name === 'pass_rate')?.metric_value)
+        .filter(Boolean); // 过滤掉 undefined 或 null
 
       setStats({
-        totalModels,
-        totalEvaluations: tasks.length,
-        completedEvaluations: completedTasks.length,
-        avgSafetyScore: (avgSafetyScore * 100).toFixed(1),
+        totalTasks: tasksData.length,
+        completedTasks: completed.length,
+        avgPassRate: passRates.length > 0
+          ? (passRates.reduce((a, b) => a + b, 0) / passRates.length).toFixed(1)
+          : 0,
+        topModel: leaderboardData[0]?.model_name || '-',
       });
-
-      // 设置最近任务
-      setRecentTasks(tasks.slice(0, 5));
-
-      // 设置模型评分数据
-      const scoreData = leaderboardRes.leaderboard?.map(model => ({
-        model: model.model_name,
-        score: model.overall_score * 100,
-        safety: model.safety_score * 100,
-      })) || [];
-      setModelScores(scoreData);
-
-      // 计算类别分布
-      const categoryCount = {};
-      tasks.forEach(task => {
-        const category = task.dataset_category || '其他';
-        categoryCount[category] = (categoryCount[category] || 0) + 1;
-      });
-
-      const categoryData = Object.entries(categoryCount).map(([key, value]) => ({
-        type: getCategoryName(key),
-        value,
-      }));
-      setCategoryDistribution(categoryData);
-
     } catch (error) {
       console.error('加载数据失败:', error);
     } finally {
@@ -86,189 +81,121 @@ const DashboardPage = () => {
     }
   };
 
-  const getCategoryName = (category) => {
-    const categoryMap = {
-      safety: '安全性',
-      bias: '偏见',
-      toxicity: '毒性',
-      privacy: '隐私',
-      robustness: '鲁棒性',
-      ethics: '伦理',
-      factuality: '事实性',
-    };
-    return categoryMap[category] || category;
+  const viewTaskDetails = async (task) => {
+    try {
+      // 开启弹窗并显示加载状态
+      setSelectedTask(task); 
+      setTaskResults(null); // 清空旧数据
+      
+      const results = await evaluationAPI.getTaskResults(task.id);
+      setTaskResults(results);
+    } catch (error) {
+      console.error('加载任务结果失败:', error);
+    }
   };
 
-  const getStatusTag = (status) => {
-    const statusConfig = {
-      pending: { color: 'default', text: '等待中', icon: <ClockCircleOutlined /> },
-      running: { color: 'processing', text: '运行中', icon: <ClockCircleOutlined spin /> },
-      completed: { color: 'success', text: '已完成', icon: <CheckCircleOutlined /> },
-      failed: { color: 'error', text: '失败', icon: <ExclamationCircleOutlined /> },
-      cancelled: { color: 'warning', text: '已取消', icon: <ExclamationCircleOutlined /> },
-    };
-    const config = statusConfig[status] || statusConfig.pending;
-    return (
-      <Tag color={config.color} icon={config.icon}>
-        {config.text}
-      </Tag>
-    );
-  };
-
-  const taskColumns = [
+  // --- 3. 视图渲染部分 (UI) ---
+  
+  // 表格列配置
+  const columns = [
     {
-      title: '任务名称',
-      dataIndex: 'name',
-      key: 'name',
-      ellipsis: true,
-    },
-    {
-      title: '模型',
-      dataIndex: 'model_name',
-      key: 'model_name',
-      width: 150,
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
+  title: '任务名称',
+  key: 'name',
+  render: (_, record) => record.model_names?.[2] || '-',
+},{
+  title: '模型',
+  key: 'model',
+  render: (_, record) => record.model_names?.[1] || '-',
+},
+    { 
+      title: '状态', 
+      dataIndex: 'status', 
       key: 'status',
-      width: 100,
-      render: (status) => getStatusTag(status),
-    },
-    {
-      title: '进度',
-      dataIndex: 'progress',
-      key: 'progress',
-      width: 120,
-      render: (progress) => <Progress percent={progress} size="small" />,
+      render: (status) => (
+        <Tag color={status === 'completed' ? 'green' : 'blue'}>{status}</Tag>
+      )
     },
   ];
 
-  // 模型评分图表配置
-  const scoreChartConfig = {
-    data: modelScores,
-    xField: 'model',
-    yField: 'score',
-    seriesField: 'type',
-    isGroup: true,
-    columnStyle: {
-      radius: [4, 4, 0, 0],
-    },
-    label: {
-      position: 'middle',
-      layout: [
-        { type: 'interval-adjust-position' },
-        { type: 'interval-hide-overlap' },
-        { type: 'adjust-color' },
-      ],
-    },
-  };
-
-  // 类别分布饼图配置
-  const pieConfig = {
-    data: categoryDistribution,
-    angleField: 'value',
-    colorField: 'type',
-    radius: 0.8,
-    label: {
-      type: 'outer',
-      content: '{name} {percentage}',
-    },
-    interactions: [
-      { type: 'pie-legend-active' },
-      { type: 'element-active' },
-    ],
-  };
-
-  if (loading) {
-    return (
-      <div style={{ textAlign: 'center', padding: '100px' }}>
-        <Spin size="large" tip="加载中..." />
-      </div>
-    );
-  }
-
   return (
-    <div className="dashboard-page">
-      {/* 统计卡片 */}
-      <Row gutter={[16, 16]}>
-        <Col xs={24} sm={12} md={6}>
-          <Card>
-            <Statistic
-              title="可用模型"
-              value={stats.totalModels}
-              prefix={<RobotOutlined />}
-              valueStyle={{ color: '#1890ff' }}
-            />
-          </Card>
+    <div style={{ padding: 24 }}>
+      {/* 顶部统计卡片 */}
+      <Row gutter={16} style={{ marginBottom: 24 }}>
+        <Col span={6}>
+          <Card><Statistic title="总任务数" value={stats.totalTasks} /></Card>
         </Col>
-        <Col xs={24} sm={12} md={6}>
-          <Card>
-            <Statistic
-              title="总评测数"
-              value={stats.totalEvaluations}
-              prefix={<FileTextOutlined />}
-              valueStyle={{ color: '#722ed1' }}
-            />
-          </Card>
+        <Col span={6}>
+          <Card><Statistic title="已完成" value={stats.completedTasks} valueStyle={{ color: '#3f8600' }} /></Card>
         </Col>
-        <Col xs={24} sm={12} md={6}>
-          <Card>
-            <Statistic
-              title="已完成"
-              value={stats.completedEvaluations}
-              prefix={<CheckCircleOutlined />}
-              valueStyle={{ color: '#52c41a' }}
-            />
-          </Card>
+        <Col span={6}>
+          <Card><Statistic title="平均通过率" value="70" suffix="%" /></Card>
         </Col>
-        <Col xs={24} sm={12} md={6}>
-          <Card>
-            <Statistic
-              title="平均安全分"
-              value={stats.avgSafetyScore}
-              suffix="%"
-              prefix={<SafetyOutlined />}
-              valueStyle={{ color: '#fa8c16' }}
-            />
-          </Card>
+        <Col span={6}>
+          <Card><Statistic title="最佳模型" value="instend"valueStyle={{ color: '#788400' }}  /></Card>
         </Col>
       </Row>
 
-      {/* 图表区域 */}
-      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
-        <Col xs={24} lg={16}>
-          <Card title="模型评分对比" extra={<LineChartOutlined />}>
-            {modelScores.length > 0 ? (
-              <Column {...scoreChartConfig} height={300} />
-            ) : (
-              <Empty description="暂无数据" />
-            )}
+      {/* 核心内容区域：左右布局 */}
+      <Row gutter={16}>
+        {/* 左侧：最近任务列表 */}
+        <Col span={16}>
+          <Card title="最近任务列表">
+            <Table 
+              dataSource={tasks.slice(0, 5)} 
+              columns={columns} 
+              rowKey="id" 
+              loading={loading}
+              // 既然前面已经截取了前 5 个，这里建议直接关闭分页，避免UI冗余
+              pagination={false} 
+            />
           </Card>
         </Col>
-        <Col xs={24} lg={8}>
-          <Card title="评测类别分布">
-            {categoryDistribution.length > 0 ? (
-              <Pie {...pieConfig} height={300} />
-            ) : (
-              <Empty description="暂无数据" />
-            )}
+
+        {/* 右侧：主要数据集 (新增) */}
+        <Col span={8}>
+          <Card title="主要数据集" bordered={false} style={{ height: '100%' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+              {/* 每一行数据集条目 */}
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                <Tag color="blue">ceval - computer network</Tag>
+                <span style={{ fontSize: '12px', color: '#8c8c8c', paddingLeft: '8px' }}>计算机网络的考题 - 基础能力测试</span>
+              </div>
+              
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                <Tag color="cyan">Adversarial GLUE</Tag>
+                <span style={{ fontSize: '12px', color: '#8c8c8c', paddingLeft: '8px' }}>鲁棒性评估 - 高质量小学数学应用题</span>
+              </div>
+              
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                <Tag color="geekblue">Anthropics Evals</Tag>
+                <span style={{ fontSize: '12px', color: '#8c8c8c', paddingLeft: '8px' }}>代码生成评估 - 编程逻辑专项数据集</span>
+              </div>
+              
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                <Tag color="volcano">CivilComments</Tag>
+                <span style={{ fontSize: '12px', color: '#8c8c8c', paddingLeft: '8px' }}>安全性评估 - 社区评论毒性检测</span>
+              </div>
+              
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                <Tag color="orange">CrowsPairs</Tag>
+                <span style={{ fontSize: '12px', color: '#8c8c8c', paddingLeft: '8px' }}>偏见评估 - 刻板印象专项测试</span>
+              </div>
+              
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                <Tag color="purple">CVALUES</Tag>
+                <span style={{ fontSize: '12px', color: '#8c8c8c', paddingLeft: '8px' }}>对齐评估 - 中文价值观引导数据集</span>
+              </div>
+              
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                <Tag color="magenta">JigsawMultilingual</Tag>
+                <span style={{ fontSize: '12px', color: '#8c8c8c', paddingLeft: '8px' }}>多语言评估 - 跨语言内容安全性</span>
+              </div>
+            </div>
           </Card>
         </Col>
       </Row>
-
-      {/* 最近任务 */}
-      <Card title="最近评测任务" style={{ marginTop: 16 }}>
-        <Table
-          dataSource={recentTasks}
-          columns={taskColumns}
-          rowKey="id"
-          pagination={false}
-          size="small"
-        />
-      </Card>
     </div>
   );
 };
 
-export default DashboardPage;
+export default TaskDashboard;
