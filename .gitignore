@@ -10,4 +10,4 @@ backend/evaluation/tmp/*
 backend/evaluation/task_logs/*
 backend/evaluation/.cache/*
 backend/logs/*
-backend/outputs
+backend/outputsbackend/evaluation/opencompass/
